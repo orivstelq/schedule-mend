@@ -25,7 +25,7 @@ function byId(a, b) {
   return a.id < b.id ? -1 : Number(a.id > b.id);
 }
 
-function domains(model, event) {
+function domains(model, event, requiredEventId) {
   const starts = event.allowedStarts ?? Array.from({ length: model.slots - event.duration + 1 }, (_, index) => index);
   const rooms = model.rooms.slice().sort(byId);
   const staff = event.staffOptions.slice().sort();
@@ -47,7 +47,7 @@ function domains(model, event) {
       }
     }
   }
-  options.push({ placement: null, score: scorePlacement(event, null) });
+  if (event.id !== requiredEventId) options.push({ placement: null, score: scorePlacement(event, null) });
   options.sort((a, b) => compare(a.score, b.score));
   return { event, options, reasons: [...reasons] };
 }
@@ -118,9 +118,21 @@ function explain(model, assignments, entries) {
   });
 }
 
-export function repair(input, { budget = 100_000 } = {}) {
+export function verifyRepair(schedule, assignments, requiredEventId) {
+  if (!assignments || (requiredEventId !== undefined && !assignments[requiredEventId]) ||
+      schedule.events.some(event => assignments[event.id] === undefined) ||
+      validateAssignments(schedule, assignments).length) {
+    throw new Error('The repair failed independent schedule validation.');
+  }
+  return summarize(schedule, assignments);
+}
+
+export function repair(input, { budget = 100_000, requiredEventId } = {}) {
   if (!Number.isInteger(budget) || budget < 0 || budget > maxBudget) throw new Error('Search budget is outside the supported range.');
   const model = indexSchedule(parseSchedule(input));
+  if (requiredEventId !== undefined && !model.events.some(event => event.id === requiredEventId)) {
+    throw new Error('The required event is unknown.');
+  }
   const assignment = Object.fromEntries(model.events.map(event => [event.id, event.locked ? event.placement : null]));
   const issues = validateAssignments(model, assignment);
   if (issues.length) return { status: 'infeasible', completePossible: false, assignments: null, issues, attempts: 0 };
@@ -133,8 +145,15 @@ export function repair(input, { budget = 100_000 } = {}) {
     fixedScore = add(fixedScore, scorePlacement(event, event.placement));
   }
 
-  const entries = model.events.filter(event => !event.locked).map(event => domains(model, event))
+  const entries = model.events.filter(event => !event.locked).map(event => domains(model, event, requiredEventId))
     .sort((a, b) => a.options.length - b.options.length || byId(a.event, b.event));
+  // Only locks occupy the schedule here. If they block every legal choice, no search can help.
+  const required = entries.find(entry => entry.event.id === requiredEventId);
+  if (required && !required.options.some(option => fits(model, usage, required.event, option.placement))) {
+    const reasons = required.options.length ? ['Every eligible placement conflicts with a locked assignment.'] : required.reasons;
+    return { status: 'infeasible', completePossible: false, assignments: null, attempts: 0,
+      issues: reasons.map(message => ({ event: requiredEventId, message })) };
+  }
   const lowerBound = Array(entries.length + 1);
   lowerBound[entries.length] = emptyScore;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -144,11 +163,16 @@ export function repair(input, { budget = 100_000 } = {}) {
   let bestScore = fixedScore;
   for (const { event, options } of entries) {
     const bestOption = options.find(option => fits(model, usage, event, option.placement));
+    // Earlier greedy choices can block the required event. Search without an incumbent.
+    if (!bestOption) {
+      bestScore = null;
+      break;
+    }
     assignment[event.id] = bestOption.placement;
     reserve(usage, event, bestOption.placement, 1);
     bestScore = add(bestScore, bestOption.score);
   }
-  let best = { ...assignment };
+  let best = bestScore && { ...assignment };
   for (const { event } of entries) {
     reserve(usage, event, assignment[event.id], -1);
     assignment[event.id] = null;
@@ -157,7 +181,7 @@ export function repair(input, { budget = 100_000 } = {}) {
   let attempts = 0;
   let stopped = false;
   function search(index, score) {
-    if (compare(add(score, lowerBound[index]), bestScore) >= 0) return;
+    if (bestScore && compare(add(score, lowerBound[index]), bestScore) >= 0) return;
     if (index === entries.length) {
       best = { ...assignment };
       bestScore = score;
@@ -166,7 +190,7 @@ export function repair(input, { budget = 100_000 } = {}) {
     const { event, options } = entries[index];
     for (const option of options) {
       const next = add(score, option.score);
-      if (compare(add(next, lowerBound[index + 1]), bestScore) >= 0) break;
+      if (bestScore && compare(add(next, lowerBound[index + 1]), bestScore) >= 0) break;
       if (attempts >= budget) {
         stopped = true;
         return;
@@ -182,9 +206,11 @@ export function repair(input, { budget = 100_000 } = {}) {
     }
   }
   search(0, fixedScore);
-  const verification = validateAssignments(model, best);
-  if (verification.length) throw new Error('The repair failed independent schedule validation.');
-  const summary = summarize(model, best);
+  if (!best) {
+    return { status: stopped ? 'budget_exhausted' : 'infeasible', completePossible: stopped ? null : false,
+      assignments: null, issues: [], attempts };
+  }
+  const summary = verifyRepair(model, best, requiredEventId);
   return {
     status: stopped ? 'budget_exhausted' : 'optimal',
     completePossible: summary.unassigned === 0 ? true : stopped ? null : false,
