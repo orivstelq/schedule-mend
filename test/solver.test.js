@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { baseline, parseSchedule, validateAssignments } from '../public/model.js';
 import { sample } from '../public/sample.js';
-import { repair } from '../public/solver.js';
+import { repair, verifyRepair } from '../public/solver.js';
+import studio from '../docs/must-fit.json' with { type: 'json' };
 
 function fixture() {
   return {
@@ -67,7 +68,69 @@ test('versioned input round-trips and rejects unknown references or impossible d
   assert.throws(() => parseSchedule({ ...sample, rooms: [sample.rooms[0], sample.rooms[0]] }), /duplicate/);
 });
 
-function oracle(model) {
+test('requiring an event swaps coverage without changing the baseline or ordinary repair', () => {
+  const model = parseSchedule(studio);
+  const proposal = repair(model);
+  assert.deepEqual(proposal.assignments, baseline(model));
+  const options = { requiredEventId: 'printing' };
+  const alternate = repair(model, options);
+  assert.equal(alternate.status, 'optimal');
+  assert.equal(alternate.completePossible, false);
+  assert.deepEqual(alternate.assignments, {
+    printing: { start: 1, room: 'studio', staff: 'jo' },
+    review: { start: 0, room: 'studio', staff: 'jo' },
+    drawing: null,
+  });
+  assert.deepEqual(alternate.summary, { unassigned: 1, changed: 3, movement: 2, missedPreferences: 1 });
+  assert.deepEqual(alternate, repair(model, options));
+  assert.deepEqual(proposal, repair(model));
+  assert.deepEqual(model, parseSchedule(studio));
+  assert.throws(() => verifyRepair(model, proposal.assignments, 'printing'), /validation/);
+  assert.throws(() => verifyRepair(model, { ...baseline(model), printing: alternate.assignments.printing }, 'printing'), /validation/);
+});
+
+test('required events respect empty windows, locks, and input diagnostics', () => {
+  const model = fixture();
+  const options = { requiredEventId: 'b' };
+  assert.throws(() => repair(model, { requiredEventId: 'missing' }), /unknown/);
+  assert.throws(() => repair(model, { ...options, budget: -1 }), /budget/);
+  model.events[0].locked = true;
+  const blocked = repair(model, { ...options, budget: 0 });
+  assert.equal(blocked.status, 'infeasible');
+  assert.match(blocked.issues[0].message, /locked assignment/);
+  assert.deepEqual(repair(model, { requiredEventId: 'a' }), repair(model));
+  model.events[1].locked = true;
+  assert.deepEqual(repair(model, options), repair(model));
+  model.events[1].locked = false;
+  model.events[1].allowedStarts = [];
+  const result = repair(model, { ...options, budget: 0 });
+  assert.equal(result.status, 'infeasible');
+  assert.equal(result.assignments, null);
+  assert.match(result.issues[0].message, /no allowed start/);
+});
+
+test('a budget stop distinguishes a verified incumbent from an unknown result', () => {
+  const model = fixture();
+  model.rooms[1].capacity = 5;
+  model.events[0].allowedStarts = [0];
+  const options = { requiredEventId: 'b', budget: 0 };
+  const unknown = repair(model, options);
+  assert.equal(unknown.status, 'budget_exhausted');
+  assert.equal(unknown.assignments, null);
+  assert.equal(unknown.completePossible, null);
+  assert.deepEqual(unknown, repair(model, options));
+  const optimal = repair(model, { requiredEventId: 'b' });
+  assert.equal(optimal.status, 'optimal');
+  assert.ok(optimal.assignments.b);
+  assert.equal(optimal.assignments.a, null);
+
+  const capped = repair(model, { requiredEventId: 'a', budget: 0 });
+  assert.equal(capped.status, 'budget_exhausted');
+  assert.ok(capped.assignments.a);
+  assert.deepEqual(validateAssignments(parseSchedule(model), capped.assignments), []);
+});
+
+function oracle(model, requiredEventId) {
   const all = [null, ...model.rooms.flatMap(room => model.staff.flatMap(person =>
     Array.from({ length: model.slots }, (_, start) => ({ room: room.id, staff: person.id, start }))))];
   let best = null;
@@ -77,7 +140,10 @@ function oracle(model) {
     let unassigned = 0, changed = 0, movement = 0, missed = 0;
     for (const [i, event] of model.events.entries()) {
       const choice = choices[i];
+      if (event.locked && (!choice || !event.placement ||
+          ['room', 'staff', 'start'].some(key => event.placement[key] !== choice[key]))) return;
       if (choice === null) {
+        if (event.id === requiredEventId) return;
         unassigned++;
         if (event.placement) changed++;
         continue;
@@ -112,7 +178,7 @@ function oracle(model) {
     }
   }
   enumerate(0);
-  return best.summary;
+  return best?.summary ?? null;
 }
 
 test('bounded search agrees with an independent exhaustive oracle', () => {
@@ -134,5 +200,19 @@ test('bounded search agrees with an independent exhaustive oracle', () => {
     assert.equal(actual.status, 'optimal', `fixture ${i}`);
     assert.deepEqual(actual.summary, oracle(parsed), `fixture ${i}`);
     assert.deepEqual(validateAssignments(parsed, actual.assignments), [], `fixture ${i}`);
+    if (i % 4 === 0) parsed.events[0].locked = true;
+    for (const { id } of parsed.events) {
+      const label = `fixture ${i}, requiring ${id}`;
+      const expected = oracle(parsed, id);
+      const forced = repair(parsed, { requiredEventId: id });
+      assert.equal(forced.status, expected ? 'optimal' : 'infeasible', label);
+      if (!expected) {
+        assert.equal(forced.assignments, null, label);
+        continue;
+      }
+      assert.ok(forced.assignments[id], label);
+      assert.deepEqual(forced.summary, expected, label);
+      assert.deepEqual(validateAssignments(parsed, forced.assignments), [], label);
+    }
   }
 });

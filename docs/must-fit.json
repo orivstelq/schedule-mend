@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "title": "Studio morning",
+  "start": "2026-03-04T09:00:00.000Z",
+  "slotMinutes": 30,
+  "slots": 3,
+  "rooms": [{ "id": "studio", "name": "Studio", "capacity": 10 }],
+  "staff": [{ "id": "jo", "name": "Jo" }],
+  "resources": [],
+  "events": [
+    {
+      "id": "drawing", "name": "Drawing", "duration": 2, "attendees": 8,
+      "staffOptions": ["jo"], "allowedStarts": [0],
+      "placement": { "start": 0, "room": "studio", "staff": "jo" }
+    },
+    {
+      "id": "review", "name": "Portfolio review", "duration": 1, "attendees": 5,
+      "staffOptions": ["jo"], "preferredStart": 2,
+      "placement": { "start": 2, "room": "studio", "staff": "jo" }
+    },
+    {
+      "id": "printing", "name": "Printmaking", "duration": 2, "attendees": 6,
+      "staffOptions": ["jo"], "allowedStarts": [1]
+    }
+  ]
+}

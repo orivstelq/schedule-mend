@@ -1,6 +1,6 @@
 import { baseline, indexSchedule, limits, parseSchedule, placementProblems, samePlacement, timeLabel, validateAssignments } from './model.js';
 import { sample } from './sample.js';
-import { summarize } from './solver.js';
+import { summarize, verifyRepair } from './solver.js';
 
 const storageKey = 'schedule-mend-v1';
 const $ = id => document.getElementById(id);
@@ -10,6 +10,7 @@ let panel = 'disruptions';
 let selected = schedule.events[0]?.id;
 let disruption = ['room', schedule.rooms[0]?.id];
 let proposed = null;
+let alternateId = null;
 let worker;
 let message = '';
 let isError = false;
@@ -71,6 +72,13 @@ function field(label, input, explanation) {
 function stopRepair() {
   worker?.terminate();
   worker = null;
+  alternateId = null;
+  $('alternate').hidden = true;
+  $('comparison').replaceChildren();
+}
+
+function dismissAlternate() {
+  if (alternateId) stopRepair();
 }
 
 function changeSchedule(next, notice) {
@@ -86,6 +94,7 @@ function changeSchedule(next, notice) {
 }
 
 function chooseEvent(id) {
+  dismissAlternate();
   selected = id;
   panel = 'event';
   render();
@@ -120,7 +129,7 @@ function render() {
   $('title').textContent = schedule.title;
   $('calendar-date').textContent = dateText();
   $('range').textContent = `${timeLabel(schedule, 0)}–${timeLabel(schedule, schedule.slots)} UTC · ${schedule.events.length} events`;
-  $('repair').textContent = worker ? 'Cancel repair' : 'Repair schedule';
+  $('repair').textContent = worker && !alternateId ? 'Cancel repair' : 'Repair schedule';
   $('export').textContent = proposed?.assignments ? 'Export proposal' : 'Export schedule';
   $('export').disabled = Boolean(proposed?.assignments && proposed.issues.length);
   $('editor-title').textContent = panel === 'event' ? 'Event details' : 'Disruptions';
@@ -163,7 +172,8 @@ function renderGrid(assignments) {
     return node('tr', { class: selected === event.id && panel === 'event' ? 'selected' : undefined },
       node('td', { class: 'time' }, placement ? timeRange(placement, event.duration) : '—'),
       node('th', { scope: 'row' }, button(event.name, () => chooseEvent(event.id), { class: 'event-link' }),
-        event.locked && node('span', { class: 'flag' }, 'Locked')),
+        event.locked && node('span', { class: 'flag' }, 'Locked'),
+        view === 'proposed' && !placement && alternateButton(event)),
       node('td', {}, placement ? roomById.get(placement.room).name : '—'),
       node('td', {}, placement ? staffById.get(placement.staff).name : '—'),
       node('td', {}, unavailable ? node('span', { class: 'flag danger' }, 'Conflict') :
@@ -181,6 +191,12 @@ function renderIssues(issues) {
   return node('ul', { class: 'issues' }, issues.map(item => node('li', {},
     node('strong', {}, schedule.events.find(event => event.id === item.event)?.name ?? item.event),
     node('span', {}, item.message))));
+}
+
+function placementChange(event, before, after, from, to) {
+  return node('dl', { class: 'change-times' },
+    node('div', {}, node('dt', {}, from), node('dd', {}, placementText(event, before))),
+    node('div', {}, node('dt', {}, to), node('dd', {}, placementText(event, after))));
 }
 
 function renderChanges() {
@@ -201,11 +217,80 @@ function renderChanges() {
     return node('li', {},
       node('div', { class: 'change-title' }, button(event.name, () => chooseEvent(event.id), { class: 'event-link' }),
         node('span', { class: `flag ${after ? 'changed' : 'danger'}` }, after ? 'Changed' : 'Unassigned')),
-      node('dl', { class: 'change-times' },
-        node('div', {}, node('dt', {}, 'Before'), node('dd', {}, placementText(event, before))),
-        node('div', {}, node('dt', {}, 'After'), node('dd', {}, placementText(event, after)))),
-      reasons.length ? node('ul', { class: 'reason-list' }, reasons.map(reason => node('li', {}, reason))) : null);
+      placementChange(event, before, after, 'Before', 'After'),
+      reasons.length ? node('ul', { class: 'reason-list' }, reasons.map(reason => node('li', {}, reason))) : null,
+      !after && alternateButton(event));
   }));
+}
+
+function alternateButton(event) {
+  return button('What if this event must fit?', () => checkAlternate(event), {
+    id: 'fit-' + event.id, class: 'fit', disabled: worker && !alternateId,
+    'aria-label': `What if this event must fit? ${event.name}`, 'aria-controls': 'alternate',
+  });
+}
+
+function checkAlternate(event) {
+  dismissAlternate();
+  alternateId = event.id;
+  const status = $('alternate-status');
+  $('alternate').hidden = false;
+  $('alternate-title').textContent = `Read-only alternate · ${event.name}`;
+  status.classList.remove('problem');
+  status.textContent = 'Searching for an assignment…';
+  $('dismiss').textContent = 'Cancel';
+  $('alternate-title').focus();
+  runRepair(event.id, ({ result, error }) => {
+    $('dismiss').textContent = 'Close';
+    try {
+      if (error) throw new Error(error);
+      if (result.status === 'infeasible') {
+        status.textContent = 'Proven infeasible · no valid schedule can include this event.';
+        if (result.issues.length) $('comparison').append(renderIssues(result.issues));
+        return;
+      }
+      const limited = result.status === 'budget_exhausted';
+      if (limited && !result.assignments) {
+        status.textContent = 'Unknown · search limit reached without a verified alternate.';
+        return;
+      }
+      const summary = verifyRepair(schedule, result.assignments, event.id);
+      $('comparison').append(...compareAlternate(event, result.assignments, summary));
+      status.textContent = limited ? 'Feasible · search limit reached, optimality unproven.' : 'Optimal alternate';
+    } catch (problem) {
+      status.classList.add('problem');
+      status.textContent = problem.message;
+    }
+  });
+}
+
+function compareAlternate(event, assignments, summary) {
+  const metrics = [
+    ['Unassigned', 'unassigned'], ['Changed', 'changed'],
+    ['Minutes moved', 'movement', schedule.slotMinutes], ['Missed preferences', 'missedPreferences'],
+  ];
+  const scores = node('dl', { class: 'scores' }, metrics.map(([label, key, scale = 1]) => {
+    const before = proposed.summary[key] * scale;
+    const after = summary[key] * scale;
+    const delta = after - before;
+    return node('div', {}, node('dt', {}, label),
+      node('dd', {}, `${before} → ${after} (${delta > 0 ? '+' : ''}${delta})`));
+  }));
+  const others = schedule.events.filter(row => row.id !== event.id &&
+    !samePlacement(proposed.assignments[row.id], assignments[row.id]));
+  const changes = node('ul', { class: 'change-list' }, others.map(row => {
+    const before = proposed.assignments[row.id];
+    const after = assignments[row.id];
+    return node('li', {},
+      node('div', { class: 'change-title' }, node('strong', {}, row.name),
+        node('span', { class: `flag ${after ? 'changed' : 'danger'}` }, !after ? 'Unassigned' : before ? 'Moved' : 'Assigned')),
+      placementChange(row, before, after, 'Proposal', 'Alternate'));
+  }));
+  return [
+    node('strong', {}, placementText(event, assignments[event.id])),
+    node('p', {}, 'Score differences from the current proposal'), scores,
+    others.length ? changes : node('p', {}, 'No other assignments change.'),
+  ];
 }
 
 function renderDisruptions() {
@@ -369,18 +454,35 @@ function adoptProposal() {
   changeSchedule({ ...schedule, events }, 'Proposal adopted as the new baseline.');
 }
 
+function runRepair(requiredEventId, done) {
+  const active = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  worker = active;
+  function finish(data) {
+    if (worker !== active) return;
+    active.terminate();
+    worker = null;
+    done(data);
+  }
+  active.addEventListener('message', ({ data }) => finish(data));
+  active.addEventListener('error', () => finish({ error: 'The repair worker could not start. Reload the schedule and try again.' }));
+  active.postMessage({ schedule, requiredEventId });
+}
+
+$('dismiss').addEventListener('click', () => {
+  const trigger = $('fit-' + alternateId);
+  dismissAlternate();
+  trigger?.focus();
+});
+
 $('repair').addEventListener('click', () => {
+  dismissAlternate();
   if (worker) {
     stopRepair();
     announce('Repair cancelled.');
     render();
     return;
   }
-  const active = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  worker = active;
-  active.addEventListener('message', ({ data }) => {
-    if (worker !== active) return;
-    stopRepair();
+  runRepair(undefined, data => {
     if (data.error) announce(data.error, true);
     else {
       proposed = data.result;
@@ -389,18 +491,15 @@ $('repair').addEventListener('click', () => {
     }
     render();
   });
-  active.addEventListener('error', () => {
-    if (worker !== active) return;
-    stopRepair();
-    announce('The repair worker could not start. Reload the schedule and try again.', true);
-    render();
-  });
-  active.postMessage(schedule);
   announce('Repairing the schedule…');
   render();
 });
 
-document.querySelectorAll('[data-view]').forEach(tab => tab.addEventListener('click', () => { view = tab.dataset.view; render(); }));
+document.querySelectorAll('[data-view]').forEach(tab => tab.addEventListener('click', () => {
+  dismissAlternate();
+  view = tab.dataset.view;
+  render();
+}));
 document.querySelectorAll('[data-panel]').forEach(tab => tab.addEventListener('click', () => { panel = tab.dataset.panel; render(); }));
 $('sample').addEventListener('click', () => {
   if (!confirm('Replace the current schedule with the Harbor Forum sample? Export it first if you need a copy.')) return;

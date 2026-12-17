@@ -83,6 +83,15 @@ tbody tr.selected, tbody tr:hover { background: #f2f6ef; }
 .flag { display: inline-block; width: fit-content; margin: .08rem .25rem; padding: .14rem .32rem; color: #425047; border: 1px solid #c7d0c5; border-radius: 2px; font: .71rem var(--mono); white-space: nowrap; }
 .flag.danger { color: var(--danger); border-color: #d8bdb0; background: var(--danger-bg); }
 .flag.changed { color: var(--accent-dark); border-color: #b4c7b2; background: var(--selected); }
+.fit { display: block; margin-top: .45rem; font-size: .82rem; color: var(--accent-dark); }
+#alternate { margin: 1rem; padding: 1rem; border: 1px solid #b4c7b2; border-left: 4px solid var(--accent); overflow-wrap: anywhere; }
+#dismiss { flex-shrink: 0; }
+#alternate-title { margin-right: .35rem; }
+#alternate p { font-size: .9rem; margin: .65rem 0; }
+#alternate .change-list > li { padding-inline: 0; }
+.scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: .85rem; padding: .8rem; margin: 0; background: var(--selected); }
+.scores dt { color: var(--muted); font-size: .8rem; }
+.scores dd { margin: .3rem 0 0; font: .85rem var(--mono); }
 
 .editor-body { padding: 1rem 1.12rem 1.2rem; }
 .field { display: grid; gap: .33rem; font-size: .87rem; margin-bottom: .95rem; }

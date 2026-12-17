@@ -36,6 +36,14 @@
             <button type="button" data-view="changes">Changes</button>
           </div>
         </div>
+        <section id="alternate" aria-labelledby="alternate-title" hidden>
+          <div class="change-title">
+            <h3 id="alternate-title" tabindex="-1"></h3>
+            <button type="button" id="dismiss">Close</button>
+          </div>
+          <p id="alternate-status" aria-live="polite"></p>
+          <div id="comparison"></div>
+        </section>
         <div id="plan"></div>
       </section>
       <aside class="editor" aria-labelledby="editor-title">
